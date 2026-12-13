@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 
 /// `n` samples, a sync sample every `gop`, pts = 1000 · index (no reordering).
 struct Samples {
+    cancel_on_read: Option<(usize, Arc<std::sync::atomic::AtomicBool>)>,
     n: usize,
     gop: usize,
     delay: usize,
@@ -95,6 +96,11 @@ impl VideoSamples for Samples {
         (i < self.n).then_some(i)
     }
     fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+        if let Some((at, flag)) = &self.cancel_on_read
+            && i == *at
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
         Ok(vec![i as u8])
     }
     fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
@@ -111,7 +117,7 @@ impl VideoSamples for Samples {
 }
 
 fn samples(n: usize, gop: usize, delay: usize, intra: bool) -> Samples {
-    Samples { n, gop, delay, intra, resets: Default::default(), decodes: Default::default() }
+    Samples { n, gop, delay, intra, cancel_on_read: None, resets: Default::default(), decodes: Default::default() }
 }
 
 fn index_of(f: &VideoFrame) -> usize {
@@ -216,17 +222,30 @@ fn rayon_frame_requests_while_decoding_on_rayon_never_deadlock() {
 /// Waits for `rx` while `done` keeps growing. Returns `Err` with the count in `done` once
 /// `limit` has passed since the count last grew (or since the call, before it grows).
 fn wait_while_answered(rx: &std::sync::mpsc::Receiver<()>, done: &AtomicUsize, limit: Duration) -> Result<(), usize> {
+    let start = Instant::now();
+    wait_while_answered_on(|timeout| rx.recv_timeout(timeout), || start.elapsed(), done, limit)
+}
+
+/// The loop of [`wait_while_answered`]. `recv` waits up to the given time for the end, and
+/// `elapsed` returns the time since the call started.
+fn wait_while_answered_on(
+    mut recv: impl FnMut(Duration) -> Result<(), std::sync::mpsc::RecvTimeoutError>,
+    elapsed: impl Fn() -> Duration,
+    done: &AtomicUsize,
+    limit: Duration,
+) -> Result<(), usize> {
     let mut answered = done.load(Ordering::Relaxed);
-    let mut last_answer = Instant::now();
+    let mut last_answer = elapsed();
     loop {
-        match rx.recv_timeout(limit / 120) {
+        match recv(limit / 120) {
             Ok(()) => return Ok(()),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let now = done.load(Ordering::Relaxed);
+                let at = elapsed();
                 if now > answered {
                     answered = now;
-                    last_answer = Instant::now();
-                } else if last_answer.elapsed() >= limit {
+                    last_answer = at;
+                } else if at.saturating_sub(last_answer) >= limit {
                     return Err(now);
                 }
             }
@@ -237,20 +256,27 @@ fn wait_while_answered(rx: &std::sync::mpsc::Receiver<()>, done: &AtomicUsize, l
 
 #[test]
 fn a_stall_right_after_an_answer_is_reported_once_the_limit_has_passed() {
-    let (_tx, rx) = std::sync::mpsc::channel();
-    let done = Arc::new(AtomicUsize::new(0));
-    let answering = done.clone();
-    let (answer_tx, answer_rx) = std::sync::mpsc::channel();
-    let limit = Duration::from_secs(2);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        let answer = Instant::now();
-        answering.fetch_add(1, Ordering::Relaxed);
-        let _ = answer_tx.send(answer);
-    });
-    assert_eq!(wait_while_answered(&rx, &done, limit), Err(1));
-    let waited = answer_rx.recv().expect("answer time").elapsed();
-    assert!(waited >= limit && waited < limit * 3 / 2, "the stall was reported {waited:?} after the answer");
+    let limit = Duration::from_secs(120);
+    let poll = limit / 120;
+    let clock = std::cell::Cell::new(Duration::ZERO);
+    let done = AtomicUsize::new(0);
+    let answer = std::cell::Cell::new(None);
+    let mut waits = 0;
+    // Each wait times out and moves the clock on by its timeout. The one answer arrives at the
+    // start of the third wait, while the helper is running, right after it last looked at `done`.
+    let recv = |timeout: Duration| {
+        waits += 1;
+        if waits == 3 {
+            answer.set(Some(clock.get()));
+            done.fetch_add(1, Ordering::Relaxed);
+        }
+        clock.set(clock.get() + timeout);
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    };
+    assert_eq!(wait_while_answered_on(recv, || clock.get(), &done, limit), Err(1));
+    let answered_at = answer.get().expect("the answer arrived");
+    let waited = clock.get() - answered_at;
+    assert!(waited >= limit && waited <= limit + poll, "the stall was reported {waited:?} after the answer");
 }
 
 #[test]
@@ -364,6 +390,27 @@ fn draft_frames_are_served_to_draft_requests_only() {
     let s2 = samples(300, 250, 3, false);
     let c2 = GopCache::new(None);
     assert!((0..12).all(|i| !is_draft(&c2.frame(&s2, i * 1000).expect("frame"))));
+}
+
+#[test]
+fn cancelled_catch_up_does_not_wait_for_a_skipped_picture() {
+    // Cancel after reading disposable sample 5 but before the delayed decoder
+    // has output a frame. A scrub back to 5 must feed it, not wait for it.
+    let mut s = samples(300, 250, 4, false);
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    s.cancel_on_read = Some((5, flag.clone()));
+    let c = GopCache::new(None);
+    let r = filmcraft_media::cancel::with_cancel(&flag, || c.frame_late(&s, 41_000, Some(41_000)));
+    assert!(matches!(r, Err(CodecError::Cancelled)));
+    assert_eq!(s.decodes.load(Ordering::Relaxed), 3);
+    // Already submitted picture 4 is still in flight and can be retrieved
+    // without restarting. Picture 5 was not submitted and still needs a seek.
+    assert_eq!(index_of(&c.frame(&s, 4_000).expect("pending picture")), 4);
+    assert_eq!(s.resets.load(Ordering::Relaxed), 1);
+    assert_eq!(s.decodes.load(Ordering::Relaxed), 3 + 4);
+    assert_eq!(index_of(&c.frame(&s, 5_000).expect("skipped picture")), 5);
+    assert_eq!(s.resets.load(Ordering::Relaxed), 2);
+    assert_eq!(s.decodes.load(Ordering::Relaxed), 3 + 4 + 6 + 4);
 }
 
 #[test]
@@ -1218,6 +1265,102 @@ fn random_access_search_is_bounded_when_every_claimed_keyframe_is_not_one() {
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let r = filmcraft_media::cancel::with_cancel(&flag, || random_access_at_or_before(&s, 0, |_| Some(true)));
     assert!(matches!(r, Err(CodecError::Cancelled)));
+}
+
+/// A decoder whose GPU frame cannot be downloaded and whose GPU or CPU decode omits sample 2.
+fn recovery_samples(omit_on_gpu: bool) -> impl VideoSamples {
+    // A device picture whose download fails, as after the GPU went away.
+    #[derive(Debug)]
+    struct Lost;
+    impl filmcraft_frame::Nv12Surface for Lost {
+        fn textures(&self) -> &dyn std::any::Any {
+            &()
+        }
+        fn download(&self) -> Result<[Arc<Vec<u8>>; 3], String> {
+            Err("device lost".into())
+        }
+    }
+    struct Resident {
+        decoder: Box<dyn VideoDecoder>,
+        omit_on_gpu: bool,
+    }
+    impl VideoDecoder for Resident {
+        fn decode(&mut self, sample: &[u8], pts: i64) -> crate::Result<Vec<DecodedFrame>> {
+            let resident = filmcraft_frame::wants_resident_nv12();
+            let mut out = self.decoder.decode(sample, pts)?;
+            if resident == self.omit_on_gpu {
+                out.retain(|d| d.pts != 2000);
+            }
+            if resident {
+                for picture in &mut out {
+                    picture.frame.data = filmcraft_frame::PixelData::Nv12(Arc::new(Lost));
+                }
+            }
+            Ok(out)
+        }
+        fn flush(&mut self) -> Vec<DecodedFrame> {
+            self.decoder.flush()
+        }
+        fn reset(&mut self) {
+            self.decoder.reset()
+        }
+        fn name(&self) -> &str {
+            "resident"
+        }
+    }
+    struct Gpu(Samples, bool);
+    impl VideoSamples for Gpu {
+        fn count(&self) -> usize {
+            self.0.count()
+        }
+        fn pts(&self, i: usize) -> i64 {
+            self.0.pts(i)
+        }
+        fn sync_before(&self, i: usize) -> usize {
+            self.0.sync_before(i)
+        }
+        fn sample_at(&self, t: i64) -> Option<usize> {
+            self.0.sample_at(t)
+        }
+        fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+            self.0.read(i)
+        }
+        fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
+            Ok(Box::new(Resident { decoder: self.0.make_decoder()?, omit_on_gpu: self.1 }))
+        }
+    }
+    Gpu(samples(4, 4, 0, false), omit_on_gpu)
+}
+
+#[test]
+fn recovered_picture_is_not_cached_under_an_earlier_stand_in() {
+    let s = recovery_samples(true);
+    let c = GopCache::new(None);
+    let asked = filmcraft_frame::with_resident_nv12(true, || c.frame(&s, 2000)).expect("recovered frame");
+    assert_eq!(index_of(&asked), 2, "the CPU decode recovers the requested picture");
+    assert_eq!(index_of(&c.frame(&s, 1000).expect("frame 1")), 1, "frame 1 keeps its own picture");
+}
+
+#[test]
+fn a_nested_request_recovers_a_lost_device_picture_on_the_cpu() {
+    let s = recovery_samples(true);
+    let c = GopCache::new(None);
+    let i = s.sample_at(2000).unwrap();
+    let t = filmcraft_frame::with_resident_nv12(true, || c.private_frame(&s, i, s.pts(i), s.count())).expect("recovered frame");
+    assert_eq!(index_of(&t.frame), 2, "the CPU decode recovers the requested picture");
+}
+
+#[test]
+fn an_earlier_cpu_recovery_is_not_cached_as_the_exact_picture() {
+    let samples = recovery_samples(false);
+    let cache = GopCache::new(None);
+    let resident = || filmcraft_frame::with_resident_nv12(true, || cache.frame_late_unturned(&samples, 2000, None)).unwrap().0;
+    let original = resident();
+    assert!(matches!(original.data, filmcraft_frame::PixelData::Nv12(_)));
+
+    let recovered = cache.frame(&samples, 2000).unwrap();
+    assert_eq!(index_of(&recovered), 1, "CPU recovery may return the earlier picture");
+    assert!(Arc::ptr_eq(&resident(), &original), "the earlier picture must never replace the exact entry");
 }
 
 #[test]
