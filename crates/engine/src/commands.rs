@@ -1829,8 +1829,7 @@ fn build() -> Vec<CommandSpec> {
             let snapshot = snapshot_if_dirty(s, bool_p(p, "force").unwrap_or(false))?;
             let (p, seq) = crate::demo::demo_project(&s.media);
             s.project = std::sync::Arc::new(p);
-            s.project_instance = std::sync::Arc::new(());
-            s.document_epoch = s.document_epoch.wrapping_add(1);
+            s.begin_document();
             s.demo_epoch = Some(s.document_epoch);
             s.history = Default::default();
             s.history.limit = 200;
@@ -2437,17 +2436,12 @@ fn build() -> Vec<CommandSpec> {
             let ids = s.edit("Duplicate", |p, st| {
                 let mut out = Vec::new();
                 for id in sel {
-                    if let Some(it) = p.item(id).cloned() {
-                        let bin = p.root.parent_of(id);
-                        // the copy's tracks, clips and markers get ids of their own: shared ones
-                        // let a selection or edit meant for one reach the other
-                        let mut kind = it.kind;
-                        kind.reassign_ids(&mut || p.alloc_id());
-                        let nid = p.add_item(&format!("{} Copy", it.name), it.label, kind, bin);
-                        if let Some(copy) = p.item_mut(nid) {
-                            copy.custom_label_color = it.custom_label_color;
-                        }
-                        out.push(nid);
+                    if let Some(copy) = p.duplicate_item(id) {
+                        copy.name.push_str(" Copy");
+                        // in Freeform view the copy gets a card of its own, not one on top of its
+                        // source's or in its source's stack
+                        copy.metadata.retain(|k, _| !crate::project_panel::is_freeform_key(k));
+                        out.push(copy.id);
                     }
                 }
                 st.project_selection = out.clone();
@@ -2849,24 +2843,26 @@ fn build() -> Vec<CommandSpec> {
             Ok(json!({"index": to}))
         }),
         cmd!("sequence.addEdit", "Add Edit", ["Sequence"], Some("Cmd+K"), r#"{"time":ticks?}"#, has_seq, |s, p| {
-            let t = time_p(s, p, "").unwrap_or(s.playhead());
+            // a time between frames cuts on the nearest frame, as the playhead (always on one) does
+            let t = s.sequence_rate().snap_nearest(time_p(s, p, "").unwrap_or(s.playhead()));
             // Like Premiere: selected clips under the playhead are cut, and only they (#164);
             // with none, the targeted tracks are.
             let sel = s.state.selection.clone();
             let selected_here =
                 s.active_sequence().is_some_and(|q| sel.iter().any(|c| q.find_item(*c).is_some_and(|(_, it)| it.start < t && t < it.start + it.duration)));
             let n = if selected_here {
-                s.edit_sequence("Add Edit", |q, ctx, _| Ok(edit::razor_items(q, &sel, t, ctx)))?
+                s.edit_sequence("Add Edit", |q, ctx, _| Ok(add_edit(q, t, ctx, |_, c| sel.contains(&c))))?
             } else {
                 let tg = s.targeting().targeted;
-                s.edit_sequence("Add Edit", |q, ctx, _| Ok(edit::razor(q, &tg, t, ctx)))?
+                s.edit_sequence("Add Edit", |q, ctx, _| Ok(add_edit(q, t, ctx, |tr, _| tg.is_empty() || tg.contains(&tr))))?
             };
             Ok(json!({"cuts": n.len()}))
         }),
         cmd!("sequence.addEditAllTracks", "Add Edit to All Tracks", ["Sequence"], Some("Cmd+Shift+K"), r#"{"time":ticks?}"#, has_seq, |s, p| {
-            let t = time_p(s, p, "").unwrap_or(s.playhead());
+            // a time between frames cuts on the nearest frame, as in sequence.addEdit
+            let t = s.sequence_rate().snap_nearest(time_p(s, p, "").unwrap_or(s.playhead()));
             let n = s.edit_sequence("Add Edit to All Tracks", |q, ctx, _| {
-                let mut n = edit::razor(q, &[], t, ctx);
+                let mut n = add_edit(q, t, ctx, |_, _| true);
                 n.extend(edit::captions::split_captions_at(q, &[], t, ctx));
                 Ok(n)
             })?;
@@ -3028,11 +3024,15 @@ fn build() -> Vec<CommandSpec> {
                 }
                 let scale_motion = bool_p(p, "scaleMotion").unwrap_or(false);
                 let p = p.clone();
-                let scaled = s.edit("Sequence Settings", |pr, _| {
+                let scaled = s.edit_with_display_flag("Sequence Settings", |pr, _| {
+                    let mut renamed = false;
                     if let Some(n) = str_p(&p, "name") {
-                        pr.item_mut(id).ok_or(EngineError::NoSequence)?.name = n.to_string();
+                        let item = pr.item_mut(id).ok_or(EngineError::NoSequence)?;
+                        renamed = item.name != n;
+                        item.name = n.to_string();
                     }
                     let q = pr.sequence_mut(id).ok_or(EngineError::NoSequence)?;
+                    let mut previous = q.settings.clone();
                     let old_size = (q.settings.width, q.settings.height);
                     if let Some(w) = checked_u32_p(&p, "width", CMD)? {
                         q.settings.width = w;
@@ -3074,7 +3074,10 @@ fn build() -> Vec<CommandSpec> {
                     q.settings.working_space = q.settings.color.working.label().into();
                     q.settings.validate().map_err(|e| bad(CMD, e))?;
                     let new_size = (q.settings.width, q.settings.height);
-                    Ok(if scale_motion { edit::frame_size::scale_motion(q, old_size, new_size) } else { 0 })
+                    let scaled = if scale_motion { edit::frame_size::scale_motion(q, old_size, new_size) } else { 0 };
+                    let display_changed = previous.display != q.settings.display;
+                    previous.display = q.settings.display;
+                    Ok((scaled, display_changed && !renamed && scaled == 0 && previous == q.settings))
                 })?;
                 Ok(json!({"scaledClips": scaled}))
             }
@@ -4857,6 +4860,23 @@ fn store_cut(s: &mut Session, cut: Option<Clipboard>) -> usize {
     copied
 }
 
+/// Add Edit at `t`, a time on a frame, on the clips `wanted` accepts. A video clip whose own edge
+/// is between frames stays whole when the cut would leave less than a frame of it on either side.
+/// Audio is cut anyway: its pieces may be shorter than a frame.
+fn add_edit(q: &mut filmcraft_project::Sequence, t: Tick, ctx: &mut edit::EditCtx, wanted: impl Fn(TrackId, ClipId) -> bool) -> Vec<ClipId> {
+    let rate = q.settings.frame_rate;
+    let frame = rate.frame_at(t);
+    let (before, after) = (rate.tick_of(frame.saturating_sub(1)), rate.tick_of(frame.saturating_add(1)));
+    let clips: Vec<ClipId> = q
+        .all_tracks()
+        .filter_map(|tr| {
+            let i = tr.item_at(t).filter(|i| wanted(tr.id, i.id))?;
+            (tr.kind == TrackKind::Audio || (i.start <= before && after <= i.end())).then_some(i.id)
+        })
+        .collect();
+    edit::razor_items(q, &clips, t, ctx)
+}
+
 /// What Lift and Extract put on the clipboard, as in Premiere (#3019): the clips of the unlocked
 /// `tracks` (the targeted ones) in `range`, cut at its edges and held the way Copy holds them.
 /// Extract also cuts sync-locked tracks only to keep them in sync; that material is not copied.
@@ -5189,6 +5209,8 @@ fn set_transition_params(e: &mut filmcraft_project::EffectInstance, params: &Val
         };
         let val = match (&pd.kind, val) {
             (K::Choice(opts), V::Choice(c)) if c as usize >= opts.len() => return Err(bad(cmd, format!("`{k}` must be < {}", opts.len()))),
+            // Seeds and frame holds are discrete. Other zero-decimal controls can still have meaningful fractions.
+            (K::Float { min, max, .. }, V::Float(f)) if k == "seed" || (e.effect == "flicker" && k == "hold_frames") => V::Float(f.round().clamp(*min, *max)),
             (K::Float { min, max, .. }, V::Float(f)) => V::Float(f.clamp(*min, *max)),
             (_, v) => v,
         };
@@ -5671,6 +5693,13 @@ fn name_project(p: &mut filmcraft_project::Project, name: String) {
 
 fn write_project(s: &mut Session, path: &str, adopt: bool) -> Result<Value> {
     let t0 = web_time::Instant::now();
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::folder_edit::is_manifest(path) {
+        if adopt && s.path.as_deref() == Some(path) {
+            return s.save_folder(path);
+        }
+        return Err(EngineError::Other("Save a standard copy as .fcproj, outside the project folder".into()));
+    }
     // Save As renames the project after its new file (not an edit: no undo step, not dirty).
     let mut renamed_from = None;
     if adopt
@@ -5710,6 +5739,10 @@ fn write_project(s: &mut Session, path: &str, adopt: bool) -> Result<Value> {
         return Err(e);
     }
     if adopt {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.folder = None;
+        }
         s.path = Some(path.to_string());
         s.previews_follow_path();
         s.note_recent_project();
@@ -5728,6 +5761,10 @@ fn parent_folder(path: &str) -> String {
 /// that exists. The open project stays until that file is written.
 fn new_project(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").map(str::to_string);
+    #[cfg(not(target_arch = "wasm32"))]
+    if path.as_deref().is_some_and(crate::folder_edit::is_manifest) {
+        return Err(bad("file.newProject", "create a standard .fcproj first"));
+    }
     let name = match &path {
         Some(path) => project_name_for(path).ok_or_else(|| bad("file.newProject", "`path` needs a file name"))?,
         None => str_p(p, "name").unwrap_or("Untitled").to_string(),
@@ -5762,8 +5799,7 @@ fn new_project(s: &mut Session, p: &Value) -> Result<Value> {
         s.note_recent_project();
     } else {
         s.project = std::sync::Arc::new(project);
-        s.project_instance = std::sync::Arc::new(());
-        s.document_epoch = s.document_epoch.wrapping_add(1);
+        s.begin_document();
         s.history = Default::default();
         s.history.limit = 200;
         s.state = crate::Session::default().state;
@@ -5784,7 +5820,11 @@ fn schema_backup_path(path: &str, schema: u32) -> String {
 }
 
 /// Make `proj` the session's project (fresh history, media pool and editor state).
-pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Project, path: Option<String>, clean: bool) {
+pub(crate) fn install_project(s: &mut Session, proj: Project, path: Option<String>, clean: bool) {
+    install_with_migration(s, proj, path, clean, |_| {});
+}
+
+fn install_with_migration(s: &mut Session, mut proj: Project, path: Option<String>, clean: bool, before_change: impl FnOnce(&Project)) {
     // analyses of the project that was open must not outlive it
     filmcraft_render::vfx::clear_stabilizer_cache();
     // Stored paths become the files they name at load; what cannot be followed keeps its stored
@@ -5798,10 +5838,9 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
     s.media.add_stored(&proj, path.as_deref());
     // Projects saved before stills applied EXIF Orientation keep a portrait still's
     // unturned size and the anchors baked from it (#4613).
-    crate::still_migration::migrate_legacy_still_sizes(&mut proj, &s.media, &*s.services);
+    crate::still_migration::migrate_legacy_still_sizes(&mut proj, &s.media, &*s.services, before_change);
     s.project = std::sync::Arc::new(proj);
-    s.project_instance = std::sync::Arc::new(());
-    s.document_epoch = s.document_epoch.wrapping_add(1);
+    s.begin_document();
     s.history = Default::default();
     s.history.limit = 200;
     // The new pool opens every file anew: what is there now is what the project reads. Reads
@@ -5831,7 +5870,26 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
 }
 
 fn open_project(s: &mut Session, path: &str, discard: bool) -> Result<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::folder_edit::is_manifest(path) {
+        if !s.project_folders {
+            return Err(EngineError::Other("Opening a project folder requires --experimental-project-folders".into()));
+        }
+        let (folder, loaded) =
+            filmcraft_format::project_folder::FolderSnapshot::open(std::path::Path::new(path)).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        // Compare against resolved media paths, but never treat an in-memory repair
+        // as published. Only a project needing migration requires a separate baseline.
+        let mut baseline = None;
+        let mut result = install_loaded(s, path, discard, loaded, |p| baseline = Some(p.clone()))?;
+        result["folderRevision"] = json!(folder.revision());
+        s.attach_folder(folder, baseline);
+        return Ok(result);
+    }
     let loaded = crate::project_import::read(&*s.services, path)?;
+    install_loaded(s, path, discard, loaded, |_| {})
+}
+
+fn install_loaded(s: &mut Session, path: &str, discard: bool, loaded: filmcraft_format::Loaded, before_change: impl FnOnce(&Project)) -> Result<Value> {
     let (from, migrated) = (loaded.schema_version, loaded.migrated());
     // after the target is read, so rotating the versions cannot remove what is being opened (#3621)
     let snapshot = snapshot_if_dirty(s, discard)?;
@@ -5839,7 +5897,7 @@ fn open_project(s: &mut Session, path: &str, discard: bool) -> Result<Value> {
     // and it stays unsaved
     let backed = snapshot.is_none() || s.services.file_size(path).is_ok();
     crate::masks::discard_jobs(s);
-    install_project(s, loaded.project, Some(path.to_string()), backed);
+    install_with_migration(s, loaded.project, Some(path.to_string()), backed, before_change);
     if let Some(view) = loaded.view {
         s.restore_project_view(view);
     }
@@ -5867,6 +5925,12 @@ fn recover(s: &mut Session, id: Option<&str>) -> Result<Value> {
     let saved_at = per.local_time(c.meta.saved_unix);
     let loaded = crate::autosave::load_candidate(&c).map_err(EngineError::Other)?;
     install_project(s, loaded.project, c.meta.project_path.clone(), false);
+    // Resolve media against the source first. Recovery owns no live folder revision.
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.path.as_deref().is_some_and(crate::folder_edit::is_manifest) {
+        s.path = None;
+        s.previews.reset_temp();
+    }
     if let Some(seq) = s.state.active_sequence {
         s.events.push(crate::Event::OpenSequence(seq));
     }
@@ -5882,6 +5946,13 @@ fn recover(s: &mut Session, id: Option<&str>) -> Result<Value> {
     if per.flush().map_err(preserve)? != Some(s.revision) {
         return Err(preserve("journal revision does not match the recovered project".into()));
     }
+    // The worker has published both files, but atomic_write only syncs directories
+    // best-effort. Confirm both the entries and their new session directory before
+    // retiring the last recoverable copy. Ordinary autosaves need no extra I/O.
+    #[cfg(unix)]
+    for dir in [&per.session_dir, &crate::autosave::recovery_root(&per.data_dir)] {
+        std::fs::File::open(dir).and_then(|file| file.sync_all()).map_err(|e| preserve(format!("syncing {}: {e}", dir.display())))?;
+    }
     crate::autosave::discard_candidate(&c).map_err(|e| {
         EngineError::Other(format!(
             "Recovered project is open and its new recovery copy is confirmed, but the old recovery folder could not be fully removed: {e}. The recovery candidate remains listed; some old files may already be gone. Save the project or use Save As before retrying; if the original recovery copy remains intact, running recovery again can overwrite unsaved edits."
@@ -5889,7 +5960,7 @@ fn recover(s: &mut Session, id: Option<&str>) -> Result<Value> {
     })?;
     per.candidates.remove(idx);
     s.toast(format!("Recovered unsaved changes to {} from {saved_at}", c.meta.project_name));
-    Ok(json!({"id": c.id, "name": c.meta.project_name, "path": c.meta.project_path, "savedAt": saved_at, "revision": c.meta.revision}))
+    Ok(json!({"id": c.id, "name": c.meta.project_name, "path": s.path, "savedAt": saved_at, "revision": c.meta.revision}))
 }
 
 /// Before a dirty project is replaced, write it to the auto-save versions synchronously (also when it was
